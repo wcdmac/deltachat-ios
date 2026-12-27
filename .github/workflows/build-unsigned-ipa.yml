@@ -1,0 +1,156 @@
+name: Build Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment_target:
+        description: Minimum iOS deployment target
+        required: true
+        default: '15.0'
+        type: choice
+        options:
+          - '15.0'
+          - '15.6'
+      release_tag:
+        description: Release tag (optional; auto-generated if empty)
+        required: false
+        type: string
+  push:
+    tags:
+      - 'unsigned-*'
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: xcode-27
+    permissions:
+      contents: write
+    env:
+      DEPLOYMENT_TARGET: ${{ inputs.deployment_target || '15.0' }}
+      RELEASE_TAG_INPUT: ${{ inputs.release_tag || '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          show-progress: false
+          persist-credentials: false
+
+      - name: Install Rust toolchain and cargo-lipo
+        run: |
+          TOOLCHAIN="$(cat rust-toolchain)"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$TOOLCHAIN"
+          else
+            rustup toolchain install "$TOOLCHAIN" --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios --toolchain "$TOOLCHAIN"
+          if ! command -v cargo-lipo >/dev/null 2>&1; then
+            cargo install cargo-lipo
+          fi
+          cargo lipo --version
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ~/.cocoapods/repos
+            Pods
+          key: pods-${{ hashFiles('Podfile.lock') }}
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo
+            ~/.rustup/toolchains
+          key: cargo-${{ hashFiles('rust-toolchain', 'deltachat-ios/libraries/deltachat-core-rust/Cargo.lock') }}
+
+      - name: Cache Rust core
+        id: core-cache
+        uses: actions/cache@v4
+        with:
+          path: deltachat-ios/libraries/libdeltachat.a
+          key: unsigned-core-${{ hashFiles('rust-toolchain', 'deltachat-ios/libraries/deltachat-core-rust/Cargo.lock') }}
+
+      - name: Pod install
+        run: pod install
+
+      - name: Build unsigned app
+        env:
+          CORE_CACHE_HIT: ${{ steps.core-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -workspace deltachat-ios.xcworkspace \
+            -scheme deltachat-ios \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/build/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            DEVELOPMENT_TEAM="" \
+            IPHONEOS_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
+            SKIP_CORE_BUILD="${CORE_CACHE_HIT:-}" \
+            CI=true \
+            build
+
+      - name: Package and verify IPA
+        env:
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          APP="$PWD/build/DerivedData/Build/Products/Release-iphoneos/deltachat-ios.app"
+          test -d "$APP"
+          VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Info.plist")"
+          MIN_OS="$(plutil -extract MinimumOSVersion raw -o - "$APP/Info.plist")"
+          echo "Version=$VERSION MinimumOSVersion=$MIN_OS"
+          test "$MIN_OS" = "$DEPLOYMENT_TARGET"
+          mkdir -p Payload out
+          cp -R "$APP" Payload/
+          IPA="deltachat-ios-unsigned-${VERSION}-${SHORT_SHA:0:7}.ipa"
+          zip -qry "out/$IPA" Payload
+          unzip -tq "out/$IPA"
+          echo "IPA_NAME=$IPA" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          if codesign -dv "$APP" >/dev/null 2>&1; then
+            echo "::error::App is still signed; expected unsigned build" >&2
+            exit 1
+          fi
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$RELEASE_TAG_INPUT" ]; then
+            TAG="$RELEASE_TAG_INPUT"
+          else
+            TAG="unsigned-v${APP_VERSION}-${GITHUB_SHA:0:7}"
+          fi
+          NOTES="Unsigned IPA build (no provisioning profile, no code signature).
+          - Version: ${APP_VERSION}
+          - Minimum iOS: ${DEPLOYMENT_TARGET}
+          - Commit: ${GITHUB_SHA}
+          - Install: requires TrollStore or another sideloading method that accepts unsigned apps."
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "out/$IPA_NAME" --clobber
+          else
+            gh release create "$TAG" "out/$IPA_NAME" \
+              --title "Delta Chat iOS ${APP_VERSION} (unsigned, iOS ${DEPLOYMENT_TARGET}+)" \
+              --notes "$NOTES"
+          fi
